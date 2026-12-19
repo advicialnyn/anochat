@@ -7,7 +7,9 @@ export const dynamic = "force-dynamic";
  * Leave endpoint. Credentials travel in the JSON body (not headers) so the
  * browser can call this with navigator.sendBeacon() on tab close
  * (pagehide), which cannot set custom headers.
- * Leaving deletes the room's messages and metadata from KV immediately.
+ * Leaving deletes the chat from the leaver's side immediately; the partner
+ * keeps a read-only history until they also leave, at which point the
+ * room's messages and metadata are deleted from KV.
  */
 export async function POST(req: Request) {
   let body: { roomId?: string; userId?: string; token?: string };

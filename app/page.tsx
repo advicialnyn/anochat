@@ -46,6 +46,7 @@ export default function Home() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState("");
   const [partnerTyping, setPartnerTyping] = useState(false);
+  const [partnerLeft, setPartnerLeft] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -95,7 +96,8 @@ export default function Home() {
     }
   }, []);
 
-  // Tab close / navigation away: delete the chat immediately.
+  // Tab close / navigation away counts as leaving: the chat is deleted
+  // from our side, and from the server once both people have left.
   useEffect(() => {
     const onPageHide = () => {
       if (phaseRef.current === "chatting" || phaseRef.current === "waiting") {
@@ -113,6 +115,7 @@ export default function Home() {
     setError(null);
     setMessages([]);
     setPartnerTyping(false);
+    setPartnerLeft(false);
     setDraft("");
     try {
       const res = await fetch("/api/join", { method: "POST" });
@@ -141,6 +144,7 @@ export default function Home() {
       setSession(null);
       setMessages([]);
       setPartnerTyping(false);
+      setPartnerLeft(false);
       setEndedReason(reason);
       setPhase("ended");
     },
@@ -148,10 +152,13 @@ export default function Home() {
   );
 
   const skip = useCallback(async () => {
-    leaveNow(); // deletes this room + messages from KV immediately
+    // Leaving deletes the chat from our side at once; the partner keeps a
+    // read-only history until they leave too, then it is wiped from KV.
+    leaveNow();
     setSession(null);
     setMessages([]);
     setPartnerTyping(false);
+    setPartnerLeft(false);
     await startChat();
   }, [leaveNow, startChat]);
 
@@ -208,18 +215,31 @@ export default function Home() {
         const qs = last ? `?after=${encodeURIComponent(last.id)}` : "";
         const res = await api(`/api/room/${s.roomId}${qs}`, s);
         const data = await res.json();
-        if (stopped) return;
-        if (data.status === "ended") {
+        if (stopped || sessionRef.current?.roomId !== s.roomId) return;
+        if (res.status === 401) {
+          // We were marked as left (e.g. connection dropped): the chat is
+          // deleted from our side and our token no longer opens it.
           setSession(null);
           setMessages([]);
           setPartnerTyping(false);
+          setPartnerLeft(false);
           setEndedReason(
-            "Your partner left, so this conversation has been deleted.",
+            "You left or got disconnected, so this chat has been deleted from your side.",
           );
           setPhase("ended");
           return;
         }
-        if (data.status === "ok") {
+        if (data.status === "ended") {
+          setSession(null);
+          setMessages([]);
+          setPartnerTyping(false);
+          setPartnerLeft(false);
+          setEndedReason("This conversation has been deleted.");
+          setPhase("ended");
+          return;
+        }
+        if (data.status === "ok" || data.status === "partner-left") {
+          if (data.status === "partner-left") setPartnerLeft(true);
           if (Array.isArray(data.messages) && data.messages.length) {
             setMessages((prev) => {
               const seen = new Set(prev.map((m) => m.id));
@@ -257,12 +277,17 @@ export default function Home() {
         body: JSON.stringify({ text }),
       });
       const data = await res.json();
-      if (res.status === 410 || data.status === "ended") {
+      if (data.status === "partner-left") {
+        // Partner left: keep the history, switch to read-only.
+        setPartnerLeft(true);
+        setPartnerTyping(false);
+        return;
+      }
+      if (res.status === 410 || data.status === "ended" || res.status === 401) {
         setSession(null);
         setMessages([]);
-        setEndedReason(
-          "Your partner left, so this conversation has been deleted.",
-        );
+        setPartnerLeft(false);
+        setEndedReason("This conversation has been deleted.");
         setPhase("ended");
         return;
       }
@@ -285,7 +310,7 @@ export default function Home() {
     setDraft(value.slice(0, MAX_LENGTH));
     const s = sessionRef.current;
     const now = Date.now();
-    if (s?.roomId && value && now - lastTypingSent.current > 2000) {
+    if (!partnerLeft && s?.roomId && value && now - lastTypingSent.current > 2000) {
       lastTypingSent.current = now;
       void api(`/api/room/${s.roomId}/typing`, s, { method: "POST" }).catch(
         () => {},
@@ -309,7 +334,7 @@ export default function Home() {
           <span className="logo-mark">◐</span> AnonChat
         </div>
         <span className="privacy-pill">
-          No accounts · No history · Deleted on leave
+          No accounts · Deleted when both leave
         </span>
       </header>
 
@@ -323,8 +348,9 @@ export default function Home() {
             </h1>
             <p>
               You are paired randomly with one anonymous person. No sign-up,
-              no profile, no chat history — the moment either of you leaves,
-              the whole conversation is deleted from the server.
+              no profile, no chat history — when one of you leaves, the chat
+              is deleted from their side, and once both of you have left, the
+              whole conversation is deleted from the server for good.
             </p>
             <button
               className="btn-primary"
@@ -354,10 +380,11 @@ export default function Home() {
             </div>
             <div className="card feature">
               <div className="icon">🗑️</div>
-              <h3>Deleted on leave</h3>
+              <h3>Deleted when both leave</h3>
               <p>
-                End, skip, or close the tab and the messages are wiped from
-                storage immediately — not archived, not hidden.
+                Skip or end the chat and it is deleted from your side at
+                once. Your partner can still read it until they leave too —
+                then it is wiped from storage, not archived, not hidden.
               </p>
             </div>
             <div className="card feature">
@@ -396,32 +423,41 @@ export default function Home() {
             <div className="who">
               <div className="name">{session.partnerNickname}</div>
               <div className="sub">
-                <span className="dot" /> anonymous · you are{" "}
-                {session.nickname}
+                {partnerLeft ? (
+                  <>partner left · read-only history</>
+                ) : (
+                  <>
+                    <span className="dot" /> anonymous · you are{" "}
+                    {session.nickname}
+                  </>
+                )}
               </div>
             </div>
             <div className="head-actions">
               <button className="btn-ghost" onClick={skip} disabled={busy}>
-                Skip ⏭
+                {partnerLeft ? "Find someone new ⏭" : "Skip ⏭"}
               </button>
               <button
                 className="btn-ghost btn-danger"
                 onClick={() =>
                   endChat(
-                    "You ended the chat. The conversation has been deleted from the server.",
+                    partnerLeft
+                      ? "You both left, so this conversation has now been deleted from the server for good."
+                      : "You left, so this chat is deleted from your side. Your partner can still read it until they leave too — then it is deleted from the server for good.",
                   )
                 }
               >
-                End chat
+                {partnerLeft ? "Leave & delete" : "End chat"}
               </button>
             </div>
           </div>
 
           <div className="messages" ref={scrollRef}>
             <div className="system-note">
-              🔒 You are now chatting with {session.partnerNickname}. This
-              conversation is deleted the moment either of you leaves. Be
-              kind, and never share personal info.
+              🔒 You are now chatting with {session.partnerNickname}. If one
+              of you leaves, the chat is deleted from their side; once both
+              have left, it is deleted from the server. Be kind, and never
+              share personal info.
             </div>
             {messages.map((m) => {
               const mine = m.senderId === session.userId;
@@ -442,7 +478,15 @@ export default function Home() {
                 </div>
               );
             })}
-            {partnerTyping && (
+            {partnerLeft && (
+              <div className="system-note partner-left-note">
+                👋 {session.partnerNickname} left the chat. It is deleted
+                from their side, but kept here for you to read until you
+                leave too — when you find someone new, leave, or close this
+                tab, it is deleted from the server for good.
+              </div>
+            )}
+            {partnerTyping && !partnerLeft && (
               <div className="typing">
                 {session.partnerNickname} is typing
                 <span className="typing-dots">
@@ -454,6 +498,33 @@ export default function Home() {
             )}
           </div>
 
+          {partnerLeft ? (
+            <div className="composer readonly-bar">
+              <p>
+                This chat is read-only now. It stays here until you leave —
+                then it is deleted for good.
+              </p>
+              <div className="ended-actions">
+                <button
+                  className="btn-primary"
+                  onClick={skip}
+                  disabled={busy}
+                >
+                  Find someone new →
+                </button>
+                <button
+                  className="btn-ghost btn-danger"
+                  onClick={() =>
+                    endChat(
+                      "You both left, so this conversation has now been deleted from the server for good.",
+                    )
+                  }
+                >
+                  Leave &amp; delete chat
+                </button>
+              </div>
+            </div>
+          ) : (
           <div className="composer">
             <div className="composer-row">
               <textarea
@@ -506,6 +577,7 @@ export default function Home() {
             </div>
             {error && <div className="error-note">{error}</div>}
           </div>
+          )}
         </section>
       )}
 
@@ -533,9 +605,10 @@ export default function Home() {
       )}
 
       <footer className="footer">
-        Chats live only in temporary KV storage while both people are present
-        and are deleted immediately when either person leaves. Nothing is
-        saved to a database, and there is no account to delete.
+        Chats live only in temporary KV storage. When one person leaves, the
+        chat is deleted from their side; when both have left, it is deleted
+        from the server immediately. Nothing is archived, and there is no
+        account to delete.
       </footer>
     </main>
   );

@@ -2,9 +2,11 @@
 
 Random anonymous one-to-one chat, built with **Next.js (App Router) +
 TypeScript**, designed to run on **Vercel** with **KV (Upstash Redis)**
-storage. No accounts, no profiles, no chat history: **the moment either
-person leaves, skips, ends the chat, or closes the tab, the room's messages
-and metadata are deleted from KV immediately.**
+storage. No accounts, no profiles, no chat history: **when one person
+leaves, skips, ends the chat, or closes the tab, the chat is deleted from
+their side immediately, while the other person keeps a read-only copy of
+the history. The moment both people have left, the room's messages and
+metadata are deleted from KV.**
 
 LaTeX math is rendered with **KaTeX**: `$x^2$` for inline math and
 `$$…$$` for block math, with a live preview in the composer.
@@ -14,7 +16,8 @@ LaTeX math is rendered with **KaTeX**: `$x^2$` for inline math and
 - Random 1-to-1 pairing from a waiting queue (first-come, first-served)
 - Generated anonymous nicknames, fresh identity every chat
 - Skip / next, end chat, partner-left detection, typing indicator
-- Messages deleted from storage immediately on leave (see below)
+- Deleted from the leaver's side immediately; partner keeps read-only
+  history until they leave too, then it is wiped from storage (see below)
 - KaTeX rendering (inline + block) with composer preview and insert buttons
 - Modern dark UI, responsive / mobile-friendly
 - Security basics: unguessable IDs, per-participant secret token (only its
@@ -37,30 +40,43 @@ KV keys used (all with short TTL backstops):
 | `queue:waiting` | list of people waiting to be paired | 1 h backstop |
 | `wait:<userId>` | waiting presence | 20 s, refreshed by polling |
 | `waitentry:<userId>` | queue entry (for cancel/removal) | 1 h backstop |
-| `match:<userId>` | "you've been paired" notice | 2 h backstop |
-| `room:<roomId>` | room metadata (participants, token hashes) | 2 h backstop |
-| `msgs:<roomId>` | message list, capped at last 200 | 1 h after last activity |
+| `match:<userId>` | "you've been paired" notice | 1 h backstop |
+| `room:<roomId>` | room metadata (participants, token hashes) | 1 h, refreshed while someone is viewing |
+| `msgs:<roomId>` | message list, capped at last 200 | 1 h, refreshed while someone is viewing |
+| `left:<roomId>:<userId>` | "this participant has left" marker | 1 h, refreshed while partner views |
 | `presence:<roomId>:<userId>` | in-chat heartbeat | 15 s, refreshed by polling |
 | `typing:<roomId>:<userId>` | typing flag | 4 s |
 | `rl:…` | rate-limit counters (join IPs stored only as a hash) | ~1 min |
 
 ### Deletion / privacy model
 
-A chat is deleted from KV — messages, room metadata, presence, typing
-flags, and match notices — as soon as any of these happen:
+Leaving is per-person, and deletion from the server happens when **both**
+people have left:
 
-1. Either user clicks **End chat** or **Skip**.
-2. Either user **closes the tab / navigates away** (`pagehide` +
-   `navigator.sendBeacon` calls the leave endpoint).
-3. A partner's **heartbeat goes stale** (crash, lost connection, killed
-   browser): the other side's next poll notices the missing presence key
-   and deletes the room then. In practice this is within ~15–25 seconds.
-4. TTL backstops expire anything left behind by a total failure
-   (messages ≤ 1 h after last activity, room metadata ≤ 2 h).
+1. One user clicks **End chat** / **Skip**, or **closes the tab**
+   (`pagehide` + `navigator.sendBeacon` calls the leave endpoint): they are
+   marked as left and immediately lose all access — their token can no
+   longer read or write the chat. The chat is deleted from their side.
+   A skipper goes straight into a new pairing; the old room is independent.
+2. The person who remains keeps the **full history in a read-only state**
+   ("partner left"). They cannot send new messages, but they can read the
+   chat for as long as they stay on the page.
+3. When that remaining person also leaves — **Find someone new**, **Leave
+   & delete**, or closing the tab — the room is deleted from KV
+   immediately: messages, room metadata, presence, typing flags, left
+   markers, and match notices.
+4. A partner's **heartbeat going stale** (crash, lost connection, killed
+   browser) counts as that partner leaving: the other side's next poll
+   marks them left within ~15–25 seconds and switches to the read-only
+   history. If both sides vanish, the second stale detection (or the TTL
+   backstop) removes the room.
+5. TTL backstops expire anything abandoned: while at least one participant
+   keeps viewing, the history TTL is refreshed by polling; once nobody is
+   viewing any more, messages and metadata expire within **1 hour** of the
+   last activity/poll. That is the maximum retention.
 
 There is no database of chats, no message archive, and no account system.
-After deletion, the partner simply sees "partner left" — the content is
-gone, not hidden.
+Once both people have left, the content is gone from KV, not hidden.
 
 ## Local development
 
@@ -104,8 +120,9 @@ Scripts: `npm run dev`, `npm run build`, `npm run start`,
 4. **Deploy** (or redeploy if you connected storage after the first
    deploy — env vars only take effect on a new deployment).
 5. Open the site in two browsers and click **Start chatting** in both to
-   verify pairing, messaging, and that ending one side shows
-   "partner left" on the other.
+   verify pairing and messaging. End the chat on one side: that side loses
+   the chat, the other side keeps a read-only history. Leave on the second
+   side too and the conversation is deleted from KV.
 
 That's it — no other services, secrets, or configuration are required.
 
@@ -116,12 +133,14 @@ That's it — no other services, secrets, or configuration are required.
   version would need an external realtime service (e.g. Pusher/Ably) or a
   long-lived server elsewhere.
 - **Abrupt disconnects**: if a browser is killed or the network drops so
-  the leave beacon never arrives, deletion happens when the partner's
-  next poll sees the stale heartbeat (~15–25 s), with TTLs as the final
-  backstop. "Immediately" is guaranteed for every normal leave path.
+  the leave beacon never arrives, that person is marked as left when the
+  partner's next poll sees the stale heartbeat (~15–25 s). If nobody is
+  left viewing, TTLs remove the room within 1 hour. Deletion from the
+  server is immediate once both sides have left by any normal path.
 - **Background tabs**: browsers throttle timers in background tabs, so
   leaving the chat tab in the background for a long time can look like a
-  disconnect and end the chat (privacy-safe, occasionally annoying).
+  disconnect: that person is marked as left and loses access, while the
+  partner keeps the read-only history until they leave.
 - **No moderation tooling**: anyone can say anything to a stranger. There
   is rate limiting and a length cap, but no profanity filter, reporting,
   or bans. Add those before promoting a public instance widely, and check

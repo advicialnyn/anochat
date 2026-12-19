@@ -8,8 +8,12 @@ export const MAX_STORED_MESSAGES = 200;
 const QUEUE_KEY = "queue:waiting";
 const QUEUE_TTL = 3600; // backstop only; entries are validated by presence
 const WAIT_PRESENCE_TTL = 20; // seconds; refreshed by wait polling
-const ROOM_TTL = 2 * 3600; // backstop; rooms are deleted on leave
-const MESSAGES_TTL = 3600; // backstop after last activity
+// A room is deleted the moment BOTH participants have left. Until then the
+// remaining participant keeps a read-only history, refreshed by their
+// polling; if nobody polls any more, everything expires within this TTL.
+const HISTORY_TTL = 3600; // 1 h after last activity/poll (backstop)
+const ROOM_TTL = HISTORY_TTL;
+const MESSAGES_TTL = HISTORY_TTL;
 const PRESENCE_TTL = 15; // seconds; refreshed by chat polling heartbeat
 const MATCH_GRACE_MS = 25_000; // time for a matched partner to arrive
 const TYPING_TTL = 4;
@@ -92,6 +96,11 @@ const presenceKey = (roomId: string, userId: string) =>
   `presence:${roomId}:${userId}`;
 const typingKey = (roomId: string, userId: string) =>
   `typing:${roomId}:${userId}`;
+// Per-participant "has left" marker. Separate keys (rather than a flag in
+// the room JSON) make simultaneous leaves race-safe: each side sets its own
+// marker, then checks the partner's — whoever checks second sees both.
+const leftKey = (roomId: string, userId: string) =>
+  `left:${roomId}:${userId}`;
 const matchKey = (userId: string) => `match:${userId}`;
 const waitKey = (userId: string) => `wait:${userId}`;
 const waitEntryKey = (userId: string) => `waitentry:${userId}`;
@@ -120,8 +129,8 @@ function authenticate(
 
 /**
  * Delete EVERYTHING about a room from KV: messages, metadata, presence,
- * typing flags and match notices. Called the moment either side leaves,
- * skips, ends the chat, or is detected as gone.
+ * typing flags, left markers and match notices. Called only once BOTH
+ * participants have left (or been detected as gone).
  */
 export async function deleteRoom(room: Room): Promise<void> {
   const store = getStore();
@@ -130,10 +139,54 @@ export async function deleteRoom(room: Room): Promise<void> {
     keys.push(
       presenceKey(room.id, p.userId),
       typingKey(room.id, p.userId),
+      leftKey(room.id, p.userId),
       matchKey(p.userId),
     );
   }
   await store.del(...keys);
+}
+
+const hasLeft = (roomId: string, userId: string) =>
+  getStore().exists(leftKey(roomId, userId));
+
+/**
+ * Mark one participant as left: they lose all access to the chat, but the
+ * partner keeps a read-only history. If the partner has already left too,
+ * the whole room is deleted from KV immediately.
+ */
+async function markLeft(room: Room, userId: string): Promise<void> {
+  const store = getStore();
+  const partner = room.participants.find((p) => p.userId !== userId)!;
+  await store.set(leftKey(room.id, userId), "1", HISTORY_TTL);
+  // The leaver's presence/typing/match notice go now; their token no longer
+  // grants any read or write (checked via the left marker everywhere).
+  await store.del(
+    presenceKey(room.id, userId),
+    typingKey(room.id, userId),
+    matchKey(userId),
+  );
+  if (await hasLeft(room.id, partner.userId)) {
+    await deleteRoom(room);
+    return;
+  }
+  // Partner remains: keep the history alive for them (TTL backstop only).
+  await store.expire(roomKey(room.id), ROOM_TTL);
+  await store.expire(messagesKey(room.id), MESSAGES_TTL);
+}
+
+/**
+ * Authenticate AND require that this participant has not left. A user who
+ * left/skipped gets nothing back — the chat is deleted from their side.
+ */
+async function authenticateActive(
+  room: Room,
+  userId: string,
+  token: string,
+): Promise<{ me: Participant; partner: Participant } | null> {
+  const auth = authenticate(room, userId, token);
+  if (!auth) return null;
+  if (await hasLeft(room.id, userId)) return null;
+  return auth;
 }
 
 /* -------------------------------- Rate limit ------------------------------- */
@@ -254,6 +307,9 @@ export async function checkWait(
     const notice = JSON.parse(matchRaw) as MatchNotice;
     if (!tokenMatches(token, notice.tokenHash))
       return { status: "unauthorized" };
+    // Already marked left (e.g. heartbeat went stale before we noticed the
+    // match): no resurrecting presence or access.
+    if (await hasLeft(notice.roomId, userId)) return { status: "expired" };
     // Heartbeat presence so the partner does not think we vanished.
     await store.set(presenceKey(notice.roomId, userId), "1", PRESENCE_TTL);
     return {
@@ -298,6 +354,9 @@ export async function cancelWait(
 
 export type RoomState =
   | { status: "ok"; messages: ChatMessage[]; partnerTyping: boolean }
+  // Partner left/skipped/vanished: history stays readable for the person
+  // who remains, but sending is closed. Deleted once they leave too.
+  | { status: "partner-left"; messages: ChatMessage[]; partnerTyping: false }
   | { status: "ended" }
   | { status: "unauthorized" };
 
@@ -310,20 +369,31 @@ export async function getRoomState(
   const store = getStore();
   const room = await loadRoom(roomId);
   if (!room) return { status: "ended" };
-  const auth = authenticate(room, userId, token);
+  const auth = await authenticateActive(room, userId, token);
   if (!auth) return { status: "unauthorized" };
 
   // Heartbeat: this poll is our presence signal.
   await store.set(presenceKey(roomId, userId), "1", PRESENCE_TTL);
+  // While someone is still here viewing, keep the history from expiring
+  // under them; the TTL is only a backstop for abandoned rooms.
+  await store.expire(roomKey(roomId), ROOM_TTL);
+  await store.expire(messagesKey(roomId), MESSAGES_TTL);
 
-  const partnerPresent = await store.exists(
-    presenceKey(roomId, auth.partner.userId),
-  );
-  if (!partnerPresent && Date.now() - room.createdAt > MATCH_GRACE_MS) {
-    // Partner closed the tab / lost connection without leaving cleanly.
-    // Delete the whole chat right now rather than waiting for TTLs.
-    await deleteRoom(room);
-    return { status: "ended" };
+  let partnerLeft = await hasLeft(roomId, auth.partner.userId);
+  if (!partnerLeft) {
+    const partnerPresent = await store.exists(
+      presenceKey(roomId, auth.partner.userId),
+    );
+    if (!partnerPresent && Date.now() - room.createdAt > MATCH_GRACE_MS) {
+      // Partner closed the tab / lost connection without leaving cleanly.
+      // Mark THEM left (they lose access); we keep the read-only history.
+      await markLeft(room, auth.partner.userId);
+      partnerLeft = true;
+    }
+  } else {
+    // Keep the partner's left marker alive as long as we are viewing, so
+    // the read-only state (and their loss of access) cannot lapse.
+    await store.expire(leftKey(roomId, auth.partner.userId), HISTORY_TTL);
   }
 
   const rawMessages = await store.lrange(messagesKey(roomId));
@@ -343,6 +413,9 @@ export async function getRoomState(
     if (idx >= 0) messages = all.slice(idx + 1);
   }
 
+  if (partnerLeft) {
+    return { status: "partner-left", messages, partnerTyping: false };
+  }
   const partnerTyping = await store.exists(
     typingKey(roomId, auth.partner.userId),
   );
@@ -354,12 +427,23 @@ export async function sendMessage(
   userId: string,
   token: string,
   text: string,
-): Promise<ChatMessage | "ended" | "unauthorized" | "rate-limited"> {
+): Promise<
+  ChatMessage | "ended" | "partner-left" | "unauthorized" | "rate-limited"
+> {
   const store = getStore();
   const room = await loadRoom(roomId);
   if (!room) return "ended";
-  const auth = authenticate(room, userId, token);
+  const auth = await authenticateActive(room, userId, token);
   if (!auth) return "unauthorized";
+  // Read-only once the partner has left (or vanished): no new messages.
+  if (await hasLeft(roomId, auth.partner.userId)) return "partner-left";
+  const partnerPresent = await store.exists(
+    presenceKey(roomId, auth.partner.userId),
+  );
+  if (!partnerPresent && Date.now() - room.createdAt > MATCH_GRACE_MS) {
+    await markLeft(room, auth.partner.userId);
+    return "partner-left";
+  }
   if (!(await rateLimit(`msg:${userId}`, 30))) return "rate-limited";
 
   const message: ChatMessage = {
@@ -384,13 +468,17 @@ export async function setTyping(
   token: string,
 ): Promise<void> {
   const room = await loadRoom(roomId);
-  if (!room || !authenticate(room, userId, token)) return;
+  if (!room) return;
+  const auth = await authenticateActive(room, userId, token);
+  if (!auth || (await hasLeft(roomId, auth.partner.userId))) return;
   await getStore().set(typingKey(roomId, userId), "1", TYPING_TTL);
 }
 
 /**
- * Leave a room: verify membership, then delete messages + metadata from KV
- * immediately. Idempotent — leaving an already-deleted room is fine.
+ * Leave a room (end / skip / tab close). The leaver immediately loses all
+ * access — the chat is deleted from their side. The partner keeps the
+ * read-only history until they also leave; the moment BOTH have left, the
+ * room's messages and metadata are deleted from KV. Idempotent.
  */
 export async function leaveRoom(
   roomId: string,
@@ -399,6 +487,9 @@ export async function leaveRoom(
 ): Promise<void> {
   const room = await loadRoom(roomId);
   if (!room) return;
-  if (!authenticate(room, userId, token)) return;
-  await deleteRoom(room);
+  const auth = authenticate(room, userId, token);
+  if (!auth) return;
+  // markLeft also handles the already-left case: it re-checks whether the
+  // partner has left too and deletes the room if so.
+  await markLeft(room, userId);
 }

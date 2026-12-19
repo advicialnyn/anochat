@@ -27,6 +27,8 @@ export async function POST(
 
   const result = await sendMessage(roomId, userId, token, text);
   if (result === "unauthorized") return json({ error: "Unauthorized" }, 401);
+  if (result === "partner-left")
+    return json({ status: "partner-left" }, 410);
   if (result === "ended") return json({ status: "ended" }, 410);
   if (result === "rate-limited")
     return json({ error: "Slow down a little." }, 429);
